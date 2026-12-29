@@ -1,0 +1,38 @@
+#+title: lispm-prolog
+
+Optional Org-mode Prolog query plugin for =lispm-agent=, powered by the
+embedded SBCL Prolog engine in =lispm-kernel= (=lispm-kernel-prolog=).
+
+* Layout
+
+- =lisp/lispm-prolog-workspace.el=: Org workspace file collection,
+  multi-project ID namespacing, and plugin extension hooks
+  (=lispm-prolog-extra-files-functions=, =lispm-prolog-extra-rules-functions=).
+- =lisp/lispm-prolog-runtime.el=: Customizations, preset queries,
+  =lispm-kernel= capability discovery, and synchronous RPC runners.
+- =lisp/lispm-prolog-format.el=: Token-budgeted query and explain
+  result formatters.
+- =lisp/lispm-prolog-tools.el=: Deferred read-only agent tools
+  (=prolog_query=, =prolog_explain=) and interactive command
+  (=lispm-prolog-query-interactive=).
+- =lisp/lispm-prolog.el=: Package entry point.
+- =test/lispm-prolog-test.el=: ERT unit and live-kernel integration tests.
+
+* Usage
+
+Add =lisp/= to =load-path= before loading =lispm-agent=.  When present on
+=load-path=, =lispm-agent= loads =lispm-prolog= optionally; otherwise
+=lispm-agent= runs without Prolog tools.
+
+#+begin_src emacs-lisp
+(add-to-list 'load-path "/path/to/lispm-prolog/lisp")
+(require 'lispm-prolog)
+(setq lispm-prolog-enabled t)
+#+end_src
+
+* Development
+
+#+begin_src sh
+make compile
+make test
+#+end_src
