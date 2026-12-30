@@ -16,10 +16,23 @@
   "Directory containing `lispm-prolog-test.el'.")
 
 (defun lispm-prolog-test--invoke (tool-name input)
-  "Invoke registered tool TOOL-NAME with alist INPUT."
+  "Invoke registered tool TOOL-NAME with alist INPUT (awaiting async tools)."
   (let ((tool (lispm-get-tool tool-name)))
     (should tool)
-    (apply (lispm-tool-function tool) (lispm-tools-arguments tool input))))
+    (if (not (lispm-tool-async tool))
+        (apply (lispm-tool-function tool) (lispm-tools-arguments tool input))
+      (let (done val is-err)
+        (apply (lispm-tool-function tool)
+               (lambda (res &optional err)
+                 (setq val res is-err err done t))
+               (lispm-tools-arguments tool input))
+        (let ((rt (lispm-prolog-runtime (lispm-prolog--agent-root lispm-current-agent))))
+          (when rt
+            (should (lispm-prolog--wait rt (lambda () done) 10))))
+        (should done)
+        (when is-err
+          (error "%s" val))
+        val))))
 
 (ert-deftest lispm-prolog-test-preset-resolution-and-formatting ()
   "Verify preset lookup and compact formatting for query and explain results."
@@ -50,7 +63,7 @@
     (should-not (lispm-prolog-active-p))
     (let ((tool (lispm-get-tool "prolog_query")))
       (should tool)
-      (should (lispm-tool-deferred tool))
+      (should-not (lispm-tool-deferred tool))
       (should-error
        (lispm-prolog-test--invoke "prolog_query" '((preset . "actionable_tasks")))))))
 
@@ -123,7 +136,23 @@
                 (should (string-match-p "Solutions: 1" out-pq))
                 (should (string-match-p "Proved" out-pe))
                 (should (string-match-p "Solutions: 1" out-all))
-                (should (string-match-p (regexp-quote (concat ":" id-base)) out-all)))))
+                (should (string-match-p (regexp-quote (concat ":" id-base)) out-all))
+                ;; 5. Async tool works when invoked inside an active kernel callback
+                (let (cb-done cb-val cb-err)
+                  (cl-letf (((symbol-function 'lispm-kernel-dispatching-p)
+                             (lambda (_rt) t)))
+                    (should-error
+                     (lispm-prolog-run-query principal :preset "actionable_tasks"))
+                    (let ((tool (lispm-get-tool "prolog_query")))
+                      (should (lispm-tool-async tool))
+                      (apply (lispm-tool-function tool)
+                             (lambda (res &optional err)
+                               (setq cb-val res cb-err err cb-done t))
+                             (lispm-tools-arguments tool '((preset . "actionable_tasks")
+                                                           (scope . "project"))))))
+                  (should (lispm-prolog--wait rt (lambda () cb-done) 10))
+                  (should-not cb-err)
+                  (should (string-match-p (regexp-quote (format "Id=%S" id-base)) cb-val))))))
         (lispm-kernel-stop rt)
         (delete-directory tmp t)))))
 
@@ -134,7 +163,8 @@
         (tool (lispm-get-tool "prolog_query")))
     (should tool)
     (should (lispm-tool-for tool))
-    (should-not (funcall (lispm-tool-for tool) nil)))
+    (should-not (funcall (lispm-tool-for tool) nil))
+    (should-not (lispm-prolog--system-prompt-hint nil)))
   (let ((lispm-prolog-max-output-chars 40))
     (let ((out (lispm-prolog-format-query-result
                 '(:status success

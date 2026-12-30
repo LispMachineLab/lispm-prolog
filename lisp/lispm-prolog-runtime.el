@@ -21,6 +21,7 @@
 (declare-function lispm-kernel-feature-p "lispm-kernel" (runtime feature))
 (declare-function lispm-kernel-dispatching-p "lispm-kernel" (runtime))
 (declare-function lispm-kernel-dispatch "lispm-kernel" (runtime))
+(declare-function lispm-kernel-cancel "lispm-kernel" (runtime id))
 (declare-function lispm-kernel-exec-runtime "lispm-kernel-exec" (&optional job directory))
 (declare-function lispm-kernel-prolog-query "lispm-kernel-prolog" (runtime &rest args))
 (declare-function lispm-kernel-prolog-explain "lispm-kernel-prolog" (runtime &rest args))
@@ -125,6 +126,115 @@ Disabled by default to avoid a second synchronous RPC on empty queries."
                preset (mapconcat #'car lispm-prolog-presets ", "))))
    (t (error "Provide either `preset' or `query'"))))
 
+;;;; Asynchronous & synchronous RPC helpers
+
+(defun lispm-prolog--require-runtime (agent)
+  "Return live Prolog runtime for AGENT, signaling if unavailable."
+  (let* ((dir (lispm-prolog--agent-root agent))
+         (rt (lispm-prolog-runtime dir)))
+    (unless rt
+      (error "Prolog kernel is not running (requires lispm-kernel with :prolog feature)"))
+    (unless (require 'lispm-kernel-prolog nil t)
+      (error "Cannot load `lispm-kernel-prolog'"))
+    rt))
+
+(cl-defun lispm-prolog-query-async (agent callback &key preset query rules scope
+                                          changed-files merkle
+                                          max-steps max-solutions
+                                          (prelude t) trace timeout)
+  "Asynchronously run a Prolog query for AGENT over its Org workspace.
+Accepts PRESET or QUERY, optional RULES, SCOPE, CHANGED-FILES, MERKLE,
+MAX-STEPS, MAX-SOLUTIONS, PRELUDE, TRACE, and TIMEOUT.  Invokes CALLBACK
+with plist `(:status STATUS :summary PLIST :solutions LIST :files-count N)'
+and returns `(RUNTIME . REQ-ID)' for optional cancellation."
+  (let* ((rt (lispm-prolog--require-runtime agent))
+         (qstr (lispm-prolog--resolve-query preset query))
+         (ws (lispm-prolog-workspace-files agent scope))
+         (files (plist-get ws :files))
+         (files-count (length files))
+         (all-rules (lispm-prolog--collect-extra-rules agent scope rules))
+         (req-id
+          (lispm-kernel-prolog-query
+           rt
+           :workspace (plist-get ws :workspace)
+           :files files
+           :root (plist-get ws :root)
+           :merkle merkle
+           :changed-files changed-files
+           :rules all-rules
+           :query qstr
+           :prelude prelude
+           :max-steps (or max-steps lispm-prolog-default-max-steps)
+           :max-solutions (or max-solutions lispm-prolog-default-max-solutions)
+           :trace trace
+           :timeout (or timeout lispm-prolog-timeout)
+           :on-result
+           (lambda (kind val)
+             (funcall callback
+                      (list :status kind
+                            :summary val
+                            :solutions (when (and (eq kind 'success) (listp val))
+                                         (plist-get val :solutions))
+                            :files-count files-count))))))
+    (cons rt req-id)))
+
+(cl-defun lispm-prolog-explain-async (agent callback &key preset query rules scope
+                                            changed-files merkle
+                                            max-steps (prelude t) timeout)
+  "Asynchronously run `prolog-explain' for AGENT over its Org workspace.
+Accepts PRESET or QUERY, optional RULES, SCOPE, CHANGED-FILES, MERKLE,
+MAX-STEPS, PRELUDE, and TIMEOUT.  Invokes CALLBACK with `(STATUS . VALUE)'
+and returns `(RUNTIME . REQ-ID)' for optional cancellation."
+  (let* ((rt (lispm-prolog--require-runtime agent))
+         (qstr (lispm-prolog--resolve-query preset query))
+         (ws (lispm-prolog-workspace-files agent scope))
+         (all-rules (lispm-prolog--collect-extra-rules agent scope rules))
+         (req-id
+          (lispm-kernel-prolog-explain
+           rt
+           :workspace (plist-get ws :workspace)
+           :files (plist-get ws :files)
+           :root (plist-get ws :root)
+           :merkle merkle
+           :changed-files changed-files
+           :rules all-rules
+           :query qstr
+           :prelude prelude
+           :max-steps (or max-steps lispm-prolog-default-max-steps)
+           :timeout (or timeout lispm-prolog-timeout)
+           :on-result
+           (lambda (kind val)
+             (unless (eq kind 'chunk)
+               (funcall callback (cons kind val)))))))
+    (cons rt req-id)))
+
+(defun lispm-prolog--format-check-hint (val)
+  "Format diagnostics plist VAL from `prolog-check' as a hint string, or nil."
+  (let ((msgs (append (mapcar (lambda (e) (plist-get e :message)) (plist-get val :errors))
+                      (mapcar (lambda (w) (plist-get w :message)) (plist-get val :warnings)))))
+    (when msgs
+      (concat "\nDiagnostics:\n"
+              (mapconcat (lambda (m) (concat "- " m)) msgs "\n")))))
+
+(defun lispm-prolog--check-hint-async (agent query rules callback)
+  "Asynchronously run `prolog-check' for AGENT on QUERY and RULES.
+Invoke CALLBACK with the formatted diagnostic hint string, or nil.
+Return `(RUNTIME . REQ-ID)' when an RPC is submitted, or nil."
+  (let ((rt (lispm-prolog-runtime (lispm-prolog--agent-root agent))))
+    (if (not (and rt (require 'lispm-kernel-prolog nil t)))
+        (progn
+          (funcall callback nil)
+          nil)
+      (cons rt
+            (lispm-kernel-prolog-check
+             rt :rules rules :query query :prelude t :timeout 5
+             :on-result
+             (lambda (kind val)
+               (unless (eq kind 'chunk)
+                 (funcall callback
+                          (when (eq kind 'success)
+                            (lispm-prolog--format-check-hint val))))))))))
+
 (cl-defun lispm-prolog-run-query (agent &key preset query rules scope
                                         changed-files merkle
                                         max-steps max-solutions
@@ -133,44 +243,24 @@ Disabled by default to avoid a second synchronous RPC on empty queries."
 Accepts PRESET or QUERY, optional RULES, SCOPE, CHANGED-FILES, MERKLE,
 MAX-STEPS, MAX-SOLUTIONS, PRELUDE, TRACE, and TIMEOUT.  Returns plist
 `(:status STATUS :summary PLIST :solutions LIST)'."
-  (let* ((dir (lispm-prolog--agent-root agent))
-         (rt (lispm-prolog-runtime dir)))
-    (unless rt
-      (error "Prolog kernel is not running (requires lispm-kernel with :prolog feature)"))
+  (let ((rt (lispm-prolog--require-runtime agent)))
     (when (and (fboundp 'lispm-kernel-dispatching-p)
                (lispm-kernel-dispatching-p rt))
       (error "Synchronous lispm-prolog-run-query forbidden inside active kernel callback"))
-    (unless (require 'lispm-kernel-prolog nil t)
-      (error "Cannot load `lispm-kernel-prolog'"))
-    (let* ((qstr (lispm-prolog--resolve-query preset query))
-           (ws (lispm-prolog-workspace-files agent scope))
-           (files (plist-get ws :files))
-           (all-rules (lispm-prolog--collect-extra-rules agent scope rules))
-           done status summary solutions)
-      (lispm-kernel-prolog-query
-       rt
-       :workspace (plist-get ws :workspace)
-       :files files
-       :root (plist-get ws :root)
-       :merkle merkle
-       :changed-files changed-files
-       :rules all-rules
-       :query qstr
-       :prelude prelude
-       :max-steps (or max-steps lispm-prolog-default-max-steps)
-       :max-solutions (or max-solutions lispm-prolog-default-max-solutions)
-       :trace trace
-       :timeout (or timeout lispm-prolog-timeout)
-       :on-result (lambda (kind val)
-                    (setq status kind summary val done t)))
-      (unless (lispm-prolog--wait rt (lambda () done) timeout)
-        (setq status 'timeout summary "Timed out waiting for prolog-query"))
-      (when (and (eq status 'success) (listp summary))
-        (setq solutions (plist-get summary :solutions)))
-      (list :status status
-            :summary summary
-            :solutions solutions
-            :files-count (length files)))))
+    (let (done result)
+      (lispm-prolog-query-async
+       agent
+       (lambda (res) (setq result res done t))
+       :preset preset :query query :rules rules :scope scope
+       :changed-files changed-files :merkle merkle
+       :max-steps max-steps :max-solutions max-solutions
+       :prelude prelude :trace trace :timeout timeout)
+      (if (lispm-prolog--wait rt (lambda () done) timeout)
+          result
+        (list :status 'timeout
+              :summary "Timed out waiting for prolog-query"
+              :solutions nil
+              :files-count 0)))))
 
 (cl-defun lispm-prolog-run-explain (agent &key preset query rules scope
                                           changed-files merkle
@@ -178,36 +268,19 @@ MAX-STEPS, MAX-SOLUTIONS, PRELUDE, TRACE, and TIMEOUT.  Returns plist
   "Synchronously run `prolog-explain' for AGENT over its Org workspace.
 Accepts PRESET or QUERY, optional RULES, SCOPE, CHANGED-FILES, MERKLE,
 MAX-STEPS, PRELUDE, and TIMEOUT.  Returns `(STATUS . VALUE)'."
-  (let* ((dir (lispm-prolog--agent-root agent))
-         (rt (lispm-prolog-runtime dir)))
-    (unless rt
-      (error "Prolog kernel is not running (requires lispm-kernel with :prolog feature)"))
+  (let ((rt (lispm-prolog--require-runtime agent)))
     (when (and (fboundp 'lispm-kernel-dispatching-p)
                (lispm-kernel-dispatching-p rt))
       (error "Synchronous lispm-prolog-run-explain forbidden inside active kernel callback"))
-    (unless (require 'lispm-kernel-prolog nil t)
-      (error "Cannot load `lispm-kernel-prolog'"))
-    (let* ((qstr (lispm-prolog--resolve-query preset query))
-           (ws (lispm-prolog-workspace-files agent scope))
-           (all-rules (lispm-prolog--collect-extra-rules agent scope rules))
-           done status value)
-      (lispm-kernel-prolog-explain
-       rt
-       :workspace (plist-get ws :workspace)
-       :files (plist-get ws :files)
-       :root (plist-get ws :root)
-       :merkle merkle
-       :changed-files changed-files
-       :rules all-rules
-       :query qstr
-       :prelude prelude
-       :max-steps (or max-steps lispm-prolog-default-max-steps)
-       :timeout (or timeout lispm-prolog-timeout)
-       :on-result (lambda (kind val)
-                    (unless (eq kind 'chunk)
-                      (setq status kind value val done t))))
+    (let (done result)
+      (lispm-prolog-explain-async
+       agent
+       (lambda (res) (setq result res done t))
+       :preset preset :query query :rules rules :scope scope
+       :changed-files changed-files :merkle merkle
+       :max-steps max-steps :prelude prelude :timeout timeout)
       (if (lispm-prolog--wait rt (lambda () done) timeout)
-          (cons status value)
+          result
         (cons 'timeout "Timed out waiting for prolog-explain")))))
 
 (defun lispm-prolog--check-hint (agent query rules)
@@ -216,17 +289,11 @@ MAX-STEPS, PRELUDE, and TIMEOUT.  Returns `(STATUS . VALUE)'."
               ((not (and (fboundp 'lispm-kernel-dispatching-p)
                          (lispm-kernel-dispatching-p rt))))
               ((require 'lispm-kernel-prolog nil t)))
-    (let (done status val)
-      (lispm-kernel-prolog-check
-       rt :rules rules :query query :prelude t :timeout 5
-       :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k val v done t))))
-      (when (and (lispm-prolog--wait rt (lambda () done) 5)
-                 (eq status 'success))
-        (let ((msgs (append (mapcar (lambda (e) (plist-get e :message)) (plist-get val :errors))
-                            (mapcar (lambda (w) (plist-get w :message)) (plist-get val :warnings)))))
-          (when msgs
-            (concat "\nDiagnostics:\n"
-                    (mapconcat (lambda (m) (concat "- " m)) msgs "\n"))))))))
+    (let (done hint)
+      (lispm-prolog--check-hint-async agent query rules
+                                      (lambda (h) (setq hint h done t)))
+      (when (lispm-prolog--wait rt (lambda () done) 5)
+        hint))))
 
 (provide 'lispm-prolog-runtime)
 ;;; lispm-prolog-runtime.el ends here

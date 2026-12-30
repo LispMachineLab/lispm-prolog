@@ -18,10 +18,61 @@
 (require 'lispm-prolog-runtime)
 (require 'lispm-prolog-format)
 
+(defvar lispm-system-prompt-functions)
+(declare-function lispm-job-register "lispm-job" (agent kind cancel-fn))
+(declare-function lispm-job-finish "lispm-job" (job))
+(declare-function lispm-kernel-cancel "lispm-kernel" (runtime id))
+
 (defun lispm-prolog--tool-available-p (&optional agent)
   "Return non-nil when Prolog tools are enabled and active for AGENT."
   (and lispm-prolog-enabled
        (lispm-prolog-active-p (lispm-prolog--agent-root agent))))
+
+(defun lispm-prolog--system-prompt-hint (agent)
+  "Return a brief system-prompt hint when Prolog tools are active for AGENT."
+  (when (lispm-prolog--tool-available-p agent)
+    (concat "For relational queries over the Org workspace "
+            "(tasks.org, memory.org, blackboard.org, inbox) such as actionable "
+            "tasks, transitive dependencies, cycles, stale notes after file "
+            "edits (pass `changed_files'), or workspace conflicts, call "
+            "`prolog_query' directly instead of reading raw Org files.")))
+
+(with-eval-after-load 'lispm-session-prompt
+  (add-hook 'lispm-system-prompt-functions #'lispm-prolog--system-prompt-hint))
+
+(defun lispm-prolog-tools-unload-function ()
+  "Remove `lispm-prolog' system-prompt hook when unloading."
+  (when (boundp 'lispm-system-prompt-functions)
+    (remove-hook 'lispm-system-prompt-functions #'lispm-prolog--system-prompt-hint))
+  nil)
+
+(defun lispm-prolog--register-job (agent state)
+  "Register an async cancellation job for AGENT referencing plist STATE.
+STATE holds `:handle' (`(RT . REQ-ID)') and `:cancelled'."
+  (when (and agent (fboundp 'lispm-job-register))
+    (lispm-job-register
+     agent 'prolog
+     (lambda ()
+       (plist-put state :cancelled t)
+       (when-let* ((h (plist-get state :handle)))
+         (plist-put state :handle nil)
+         (when (fboundp 'lispm-kernel-cancel)
+           (lispm-kernel-cancel (car h) (cdr h))))))))
+
+(defun lispm-prolog--set-job-handle (state handle)
+  "Record HANDLE in STATE, cancelling immediately if STATE was cancelled."
+  (if (plist-get state :cancelled)
+      (when (and handle (fboundp 'lispm-kernel-cancel))
+        (lispm-kernel-cancel (car handle) (cdr handle)))
+    (plist-put state :handle handle)))
+
+(defun lispm-prolog--finish-job (job state)
+  "Finish JOB when registered; return non-nil if STATE was not cancelled."
+  (plist-put state :handle nil)
+  (and (not (plist-get state :cancelled))
+       (if (and job (fboundp 'lispm-job-finish))
+           (lispm-job-finish job)
+         t)))
 
 (lispm-deftool prolog_query
     ((preset string "Named preset query over Org facts."
@@ -42,31 +93,58 @@
 Use for transitive task dependencies, cycle detection, stale notes after file edits,
 or multi-agent workspace conflicts."
   :permission memory
-  :deferred t
+  :async t
+  :concurrency 'parallel
   :for #'lispm-prolog--tool-available-p
   :keywords '("prolog" "org query" "relational query" "dependencies"
               "dependency cycle" "stale memory" "workspace conflict")
-  (let* ((cf (when changed_files (append changed_files nil)))
+  (let* ((agent lispm-current-agent)
+         (cf (when changed_files (append changed_files nil)))
          (clamped-max
           (when (integerp max_solutions)
             (max 1 (min max_solutions (max 1 lispm-prolog-max-tool-solutions)))))
-         (res (lispm-prolog-run-query
-               lispm-current-agent
-               :preset preset
-               :query query
-               :rules rules
-               :scope (if (equal scope "all") 'all 'project)
-               :changed-files cf
-               :max-solutions clamped-max)))
-    (unless (eq (plist-get res :status) 'success)
-      (error "Prolog query failed (%s): %s"
-             (plist-get res :status) (plist-get res :summary)))
-    (let* ((txt (lispm-prolog-format-query-result res))
-           (hint (when (and lispm-prolog-check-on-empty
-                            (stringp query)
-                            (null (plist-get res :solutions)))
-                   (lispm-prolog--check-hint lispm-current-agent query rules))))
-      (if hint (concat txt hint) txt))))
+         (state (list :handle nil :cancelled nil))
+         (job (lispm-prolog--register-job agent state)))
+    (condition-case err
+        (lispm-prolog--set-job-handle
+         state
+         (lispm-prolog-query-async
+          agent
+          (lambda (res)
+            (unless (plist-get state :cancelled)
+              (if (not (eq (plist-get res :status) 'success))
+                  (when (lispm-prolog--finish-job job state)
+                    (funcall done
+                             (format "Prolog query failed (%s): %s"
+                                     (plist-get res :status) (plist-get res :summary))
+                             t))
+                (let ((txt (lispm-prolog-format-query-result res)))
+                  (if (and lispm-prolog-check-on-empty
+                           (stringp query)
+                           (null (plist-get res :solutions)))
+                      (condition-case nil
+                          (lispm-prolog--set-job-handle
+                           state
+                           (lispm-prolog--check-hint-async
+                            agent query rules
+                            (lambda (hint)
+                              (when (lispm-prolog--finish-job job state)
+                                (funcall done (if hint (concat txt hint) txt))))))
+                        (error
+                         (when (lispm-prolog--finish-job job state)
+                           (funcall done txt))))
+                    (when (lispm-prolog--finish-job job state)
+                      (funcall done txt)))))))
+          :preset preset
+          :query query
+          :rules rules
+          :scope (if (equal scope "all") 'all 'project)
+          :changed-files cf
+          :max-solutions clamped-max))
+      ((error quit)
+       (let ((inhibit-quit t))
+         (lispm-prolog--finish-job job state))
+       (signal (car err) (cdr err))))))
 
 (lispm-deftool prolog_explain
     ((preset string "Named preset query to explain."
@@ -83,20 +161,36 @@ or multi-agent workspace conflicts."
   "Explain why a Prolog goal over the Org workspace succeeded (derivation tree)
 or failed (deepest failure frontier)."
   :permission memory
-  :deferred t
+  :async t
+  :concurrency 'parallel
   :for #'lispm-prolog--tool-available-p
   :keywords '("prolog explain" "why blocked" "derivation" "failure frontier")
-  (let* ((cf (when changed_files (append changed_files nil)))
-         (res (lispm-prolog-run-explain
-               lispm-current-agent
-               :preset preset
-               :query query
-               :rules rules
-               :scope (if (equal scope "all") 'all 'project)
-               :changed-files cf)))
-    (unless (eq (car res) 'success)
-      (error "Prolog explain failed (%s): %s" (car res) (cdr res)))
-    (lispm-prolog-format-explain-result res)))
+  (let* ((agent lispm-current-agent)
+         (cf (when changed_files (append changed_files nil)))
+         (state (list :handle nil :cancelled nil))
+         (job (lispm-prolog--register-job agent state)))
+    (condition-case err
+        (lispm-prolog--set-job-handle
+         state
+         (lispm-prolog-explain-async
+          agent
+          (lambda (res)
+            (when (lispm-prolog--finish-job job state)
+              (if (not (eq (car res) 'success))
+                  (funcall done
+                           (format "Prolog explain failed (%s): %s"
+                                   (car res) (cdr res))
+                           t)
+                (funcall done (lispm-prolog-format-explain-result res)))))
+          :preset preset
+          :query query
+          :rules rules
+          :scope (if (equal scope "all") 'all 'project)
+          :changed-files cf))
+      ((error quit)
+       (let ((inhibit-quit t))
+         (lispm-prolog--finish-job job state))
+       (signal (car err) (cdr err))))))
 
 ;;;; Interactive Emacs command
 
