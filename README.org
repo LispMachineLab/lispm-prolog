@@ -1,4 +1,7 @@
 #+title: lispm-prolog
+#+startup: content
+
+#+HTML: <p align="center"><a href="https://lispm.ai">Website</a> · <a href="https://github.com/LispMachineLab/lispm">LispM</a> · <a href="https://github.com/LispMachineLab/lispm-agent">LispM Agent</a> · <a href="https://github.com/LispMachineLab/lispm-kernel">LispM Kernel</a></p>
 
 Optional Org-mode Prolog query plugin for =lispm-agent=, powered by the
 embedded SBCL Prolog engine in =lispm-kernel= (=lispm-kernel-prolog=).
